@@ -14,7 +14,12 @@
  * @{
  */
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <deque>
+#include <mutex>
+#include <utility>
 #include <condition_variable>
 #include <string>
 #include <set>
@@ -449,6 +454,9 @@ public:
       event_qos);
 
     srv_cg = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    param_worker_cg = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    param_worker_timer = node->create_wall_timer(
+      5ms, std::bind(&ParamPlugin::process_param_queue, this), param_worker_cg);
 
     // Custom parameter services
     //! Fetch all parameters from the device (PARAM_REQUEST_LIST).
@@ -491,6 +499,16 @@ public:
       std::bind(&ParamPlugin::list_parameters_cb, this, _1, _2), qos, srv_cg);
 
     enable_node_watch_parameters();
+
+    // Automatic full-list pulls can saturate a shared MAVLink telemetry link.
+    // Preserve upstream behavior by default; autonomy deployments can disable
+    // the scheduled pull and invoke ~/pull explicitly while disarmed.
+    auto_pull = node->declare_parameter<bool>("auto_pull", true);
+    if (!auto_pull) {
+      RCLCPP_INFO(
+        get_logger(),
+        "Automatic parameter pull disabled; use ~/pull for explicit synchronization");
+    }
 
     //! Timeout for a single PARAM_SET retry (seconds).
     node_declare_and_watch_parameter(
@@ -541,6 +559,19 @@ private:
 
   std::recursive_mutex mutex;
 
+  struct QueuedParamValue
+  {
+    mavlink::common::msg::PARAM_VALUE message;
+    rclcpp::Time stamp;
+    uint64_t connection_epoch;
+  };
+
+  std::atomic<uint64_t> connection_epoch{0};
+  std::mutex param_queue_mutex;
+  std::deque<QueuedParamValue> param_queue;
+  rclcpp::CallbackGroup::SharedPtr param_worker_cg;
+  rclcpp::TimerBase::SharedPtr param_worker_timer;
+
   rclcpp::CallbackGroup::SharedPtr srv_cg;
   rclcpp::Service<mavros_msgs::srv::ParamPull>::SharedPtr pull_srv;
   // rclcpp::Service<mavros_msgs::srv::ParamPush>::SharedPtr push_srv;
@@ -566,6 +597,7 @@ private:
   rclcpp::Duration param_set_timeout;
   rclcpp::Duration param_list_timeout;
   int param_retries_count;
+  bool auto_pull{true};
 
   enum class PR
   {
@@ -594,13 +626,45 @@ private:
     mavlink::common::msg::PARAM_VALUE & pmsg,
     plugin::filter::SystemAndOk filter [[maybe_unused]])
   {
+    QueuedParamValue queued{pmsg, node->now(), connection_epoch.load()};
+    {
+      std::lock_guard<std::mutex> lock(param_queue_mutex);
+      param_queue.emplace_back(std::move(queued));
+    }
+  }
+
+  void process_param_queue()
+  {
+    // Keep each timer callback bounded while moving the expensive parameter
+    // conversion and ROS event publication off the UAS MAVLink receive path.
+    std::deque<QueuedParamValue> batch;
+    {
+      std::lock_guard<std::mutex> lock(param_queue_mutex);
+      const auto count = std::min<size_t>(param_queue.size(), 64);
+      for (size_t i = 0; i < count; ++i) {
+        batch.emplace_back(std::move(param_queue.front()));
+        param_queue.pop_front();
+      }
+    }
+
+    for (auto & queued : batch) {
+      process_param_value(queued);
+    }
+  }
+
+  void process_param_value(QueuedParamValue & queued)
+  {
+    auto & pmsg = queued.message;
     lock_guard lock(mutex);
+    if (queued.connection_epoch != connection_epoch.load()) {
+      return;
+    }
 
     auto lg = get_logger();
     auto param_id = mavlink::to_string(pmsg.param_id);
 
-    auto update_parameter = [this, &pmsg](Parameter & p, bool is_new) {
-        p.stamp = node->now();
+    auto update_parameter = [this, &pmsg, &queued](Parameter & p, bool is_new) {
+        p.stamp = queued.stamp;
         if (uas->is_ardupilotmega()) {
           p.set_value_apm_quirk(pmsg);
         } else {
@@ -790,8 +854,17 @@ private:
     lock_guard lock(mutex);
 
     if (connected) {
-      schedule_pull();
+      if (auto_pull) {
+        schedule_pull();
+      }
     } else {
+      // Discard queued values from the previous FCU connection. A worker batch
+      // already in flight checks this epoch again before mutating the cache.
+      connection_epoch.fetch_add(1);
+      {
+        std::lock_guard<std::mutex> queue_lock(param_queue_mutex);
+        param_queue.clear();
+      }
       schedule_timer->cancel();
       clear_all_parameters();
     }
