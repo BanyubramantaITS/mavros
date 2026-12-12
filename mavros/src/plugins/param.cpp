@@ -18,6 +18,8 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <limits>
+#include <stdexcept>
 #include <mutex>
 #include <utility>
 #include <condition_variable>
@@ -412,6 +414,7 @@ public:
   Parameter param;
   std::atomic<size_t> retries_remaining;
   std::atomic<bool> completed{false};
+  const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
   std::promise<Result> promise;
 };
 
@@ -435,8 +438,7 @@ public:
     param_retries_count(3),
     param_count(-1),
     param_state(PR::IDLE),
-    param_rx_retries(param_retries_count),
-    is_timedout(false)
+    param_rx_retries(param_retries_count)
   {
     auto event_qos = rclcpp::ParameterEventsQoS();
 
@@ -510,6 +512,18 @@ public:
         "Automatic parameter pull disabled; use ~/pull for explicit synchronization");
     }
 
+    // Opt-in portable traffic pacing. Zero retains the standard bulk request.
+    // Use a positive wall-clock interval and a sufficiently long list timeout
+    // when link/FCU telemetry deadlines matter more than download speed.
+    paced_interval_ms = node->declare_parameter<int>("paced_pull_interval_ms", 0);
+    const auto queue_limit = node->declare_parameter<int>("param_queue_capacity", 2048);
+    if (paced_interval_ms < 0 || paced_interval_ms > 60000 ||
+      queue_limit < 1 || queue_limit > 65536)
+    {
+      throw std::invalid_argument("Invalid parameter pacing/queue capacity");
+    }
+    param_queue_capacity = static_cast<size_t>(queue_limit);
+
     //! Timeout for a single PARAM_SET retry (seconds).
     node_declare_and_watch_parameter(
       "param_set_timeout", param_set_timeout.seconds(), [this](const rclcpp::Parameter & p) {
@@ -564,11 +578,15 @@ private:
     mavlink::common::msg::PARAM_VALUE message;
     rclcpp::Time stamp;
     uint64_t connection_epoch;
+    std::chrono::steady_clock::time_point received;
   };
 
   std::atomic<uint64_t> connection_epoch{0};
   std::mutex param_queue_mutex;
   std::deque<QueuedParamValue> param_queue;
+  size_t param_queue_capacity{2048};
+  std::atomic<bool> queue_overflow{false};
+  std::atomic<bool> accept_param_values{true};
   rclcpp::CallbackGroup::SharedPtr param_worker_cg;
   rclcpp::TimerBase::SharedPtr param_worker_timer;
 
@@ -598,6 +616,19 @@ private:
   rclcpp::Duration param_list_timeout;
   int param_retries_count;
   bool auto_pull{true};
+  int paced_interval_ms{0};
+  using Steady = std::chrono::steady_clock;
+  Steady::time_point pull_started{};
+  Steady::time_point pull_deadline{};
+  Steady::time_point next_request{};
+  Steady::time_point request_deadline{};
+  bool request_pending{false};
+  uint16_t requested_index{0};
+  size_t request_retries{0};
+  bool cache_complete{false};
+  bool list_success{false};
+  std::vector<std::string> received_indices;
+  std::unordered_map<std::string, uint16_t> received_names;
 
   enum class PR
   {
@@ -609,46 +640,71 @@ private:
   };
 
   std::unordered_map<std::string, Parameter> parameters;
-  std::list<uint16_t> parameters_missing_idx;
+  std::set<uint16_t> parameters_missing_idx;
   std::unordered_map<std::string, std::shared_ptr<ParamSetOpt>> set_parameters;
   ssize_t param_count;
   PR param_state;
 
   size_t param_rx_retries;
-  bool is_timedout;
-  std::mutex list_cond_mutex;
-  std::condition_variable list_receiving;
+  std::condition_variable_any list_receiving;
 
   /* -*- message handlers -*- */
 
   void handle_param_value(
     const mavlink::mavlink_message_t * msg [[maybe_unused]],
     mavlink::common::msg::PARAM_VALUE & pmsg,
-    plugin::filter::SystemAndOk filter [[maybe_unused]])
+    plugin::filter::ComponentAndOk filter [[maybe_unused]])
   {
-    QueuedParamValue queued{pmsg, node->now(), connection_epoch.load()};
-    {
-      std::lock_guard<std::mutex> lock(param_queue_mutex);
-      param_queue.emplace_back(std::move(queued));
+    const auto received = Steady::now();
+    const auto epoch = connection_epoch.load();
+    if (!accept_param_values.load()) {
+      return;
     }
+    QueuedParamValue queued{pmsg, node->now(), epoch, received};
+    std::lock_guard<std::mutex> lock(param_queue_mutex);
+    if (epoch != connection_epoch.load() || !accept_param_values.load()) {
+      return;
+    }
+    if (param_queue.size() >= param_queue_capacity) {
+      queue_overflow.store(true);
+      return;
+    }
+    param_queue.emplace_back(std::move(queued));
   }
 
   void process_param_queue()
   {
-    // Keep each timer callback bounded while moving the expensive parameter
-    // conversion and ROS event publication off the UAS MAVLink receive path.
-    std::deque<QueuedParamValue> batch;
+    // A time budget limits sustained drain work, not individual DDS publish time.
+    // Overflow is a visible transaction failure, never silent cache success.
+    const auto deadline = Steady::now() + 2ms;
     {
-      std::lock_guard<std::mutex> lock(param_queue_mutex);
-      const auto count = std::min<size_t>(param_queue.size(), 64);
-      for (size_t i = 0; i < count; ++i) {
-        batch.emplace_back(std::move(param_queue.front()));
-        param_queue.pop_front();
+      lock_guard lock(mutex);
+      if (queue_overflow.exchange(false)) {
+        {
+          std::lock_guard<std::mutex> qlock(param_queue_mutex);
+          param_queue.clear();
+        }
+        RCLCPP_ERROR(get_logger(), "PR: parameter receive queue overflow; cache invalidated");
+        invalidate_transactions();
+        clear_all_parameters();
       }
     }
-
-    for (auto & queued : batch) {
+    for (size_t i = 0; i < 64 && Steady::now() < deadline; ++i) {
+      std::unique_lock<std::mutex> qlock(param_queue_mutex);
+      if (param_queue.empty()) {
+        break;
+      }
+      auto queued = std::move(param_queue.front());
+      param_queue.pop_front();
+      qlock.unlock();
       process_param_value(queued);
+    }
+
+    lock_guard lock(mutex);
+    if (pull_in_progress() && Steady::now() >= pull_deadline) {
+      finish_pull(false);
+    } else if (paced_interval_ms > 0 && pull_in_progress()) {
+      paced_tick();
     }
   }
 
@@ -656,12 +712,23 @@ private:
   {
     auto & pmsg = queued.message;
     lock_guard lock(mutex);
-    if (queued.connection_epoch != connection_epoch.load()) {
+    if (queued.connection_epoch != connection_epoch.load() ||
+      !accept_param_values.load() ||
+      (pull_in_progress() && queued.received < pull_started))
+    {
       return;
     }
 
     auto lg = get_logger();
     auto param_id = mavlink::to_string(pmsg.param_id);
+    if (param_id.empty()) {
+      return;
+    }
+    if (cache_complete && pmsg.param_count != UINT16_MAX &&
+      pmsg.param_count != param_count)
+    {
+      cache_complete = false;
+    }
 
     auto update_parameter = [this, &pmsg, &queued](Parameter & p, bool is_new) {
         p.stamp = queued.stamp;
@@ -687,10 +754,25 @@ private:
 
         // check that ack required
         auto set_it = set_parameters.find(p.param_id);
-        if (set_it != set_parameters.end()) {
-          // Guard against double-set if timeout already fired
+        if (set_it != set_parameters.end() && queued.received >= set_it->second->started) {
+          // PARAM_VALUE is the actual FCU value, not a transaction-ID ACK.
+          // Reject a mismatching value (e.g. a read-only parameter), while
+          // accepting the float32 wire rounding of a requested ROS double.
+          const auto & expected = set_it->second->param.param_value;
+          const auto & actual = p.param_value;
+          bool matches = expected == actual;
+          if (expected.get_type() == rclcpp::PARAMETER_DOUBLE &&
+            actual.get_type() == rclcpp::PARAMETER_DOUBLE)
+          {
+            matches = static_cast<float>(expected.get<double>()) ==
+              static_cast<float>(actual.get<double>());
+          } else if (expected.get_type() == rclcpp::PARAMETER_BOOL &&
+            actual.get_type() == rclcpp::PARAMETER_INTEGER)
+          {
+            matches = static_cast<int64_t>(expected.get<bool>()) == actual.get<int64_t>();
+          }
           if (!set_it->second->completed.exchange(true)) {
-            set_it->second->promise.set_value({true, p});
+            set_it->second->promise.set_value({matches, p});
           }
         }
 
@@ -721,67 +803,67 @@ private:
       RCLCPP_DEBUG_STREAM(lg, "PR: New param " << p.to_string());
     }
 
-    if (param_state == PR::RXLIST || param_state == PR::RXPARAM ||
-      param_state == PR::RXPARAM_TIMEDOUT)
+    if (!pull_in_progress()) {
+      return;
+    }
+    // Unsolicited named replies do not prove indexed list coverage.
+    if (pmsg.param_index == UINT16_MAX) {
+      return;
+    }
+    if (paced_interval_ms > 0 &&
+      (!request_pending || pmsg.param_index != requested_index))
     {
-      // we received first param. setup list timeout
-      if (param_state == PR::RXLIST) {
-        param_count = pmsg.param_count;
-        param_state = PR::RXPARAM;
-
-        parameters_missing_idx.clear();
-        if (param_count != UINT16_MAX) {
-          RCLCPP_DEBUG(lg, "PR: waiting %zu parameters", param_count);
-          // declare that all parameters are missing
-          for (uint16_t idx = 0; idx < param_count; idx++) {
-            parameters_missing_idx.push_back(idx);
-          }
-        } else {
-          RCLCPP_WARN(
-            lg, "PR: FCU does not know index for first element! "
-            "Param list may be truncated.");
-        }
+      return;
+    }
+    if (pmsg.param_count == 0 || pmsg.param_count == UINT16_MAX ||
+      pmsg.param_count > static_cast<uint32_t>(std::numeric_limits<int16_t>::max()) + 1 ||
+      pmsg.param_index >= pmsg.param_count)
+    {
+      finish_pull(false);
+      return;
+    }
+    if (param_state == PR::RXLIST) {
+      param_count = pmsg.param_count;
+      param_state = PR::RXPARAM;
+      received_indices.assign(param_count, {});
+      received_names.clear();
+      parameters_missing_idx.clear();
+      for (uint32_t idx = 0; idx < static_cast<uint32_t>(param_count); ++idx) {
+        parameters_missing_idx.insert(static_cast<uint16_t>(idx));
       }
-
-      // trying to avoid endless rerequest loop
-      // Issue #276
-      bool it_is_first_requested = false;
-      if (!parameters_missing_idx.empty()) {
-        it_is_first_requested = (parameters_missing_idx.front() == pmsg.param_index);
-      }
-
-      // remove idx for that message
-      parameters_missing_idx.remove(pmsg.param_index);
-
-      // in receiving mode we use param_rx_retries for LIST and PARAM
-      if (it_is_first_requested) {
-        RCLCPP_DEBUG(
-          lg, "PR: got a value of a requested param idx=%u, "
-          "resetting retries count", pmsg.param_index);
-        param_rx_retries = param_retries_count;
-      } else if (param_state == PR::RXPARAM_TIMEDOUT) {
-        RCLCPP_INFO(
-          lg, "PR: got an unsolicited param value idx=%u, "
-          "not resetting retries count %zu", pmsg.param_index, param_rx_retries);
-      }
-
+    }
+    if (pmsg.param_count != param_count) {
+      RCLCPP_WARN(lg, "PR: parameter count changed during synchronization");
+      finish_pull(false);
+      return;
+    }
+    auto & known_name = received_indices[pmsg.param_index];
+    auto known_index = received_names.find(param_id);
+    if ((!known_name.empty() && known_name != param_id) ||
+      (known_index != received_names.end() && known_index->second != pmsg.param_index) ||
+      parameters.at(param_id).param_value.get_type() == rclcpp::PARAMETER_NOT_SET)
+    {
+      RCLCPP_WARN(lg, "PR: inconsistent parameter index, name or type");
+      finish_pull(false);
+      return;
+    }
+    known_name = param_id;
+    received_names.emplace(param_id, pmsg.param_index);
+    const bool first_missing = !parameters_missing_idx.empty() &&
+      *parameters_missing_idx.begin() == pmsg.param_index;
+    parameters_missing_idx.erase(pmsg.param_index);
+    if (first_missing) {
+      param_rx_retries = param_retries_count;
+    }
+    if (parameters_missing_idx.empty()) {
+      finish_pull(true);
+    } else if (paced_interval_ms > 0) {
+      request_pending = false;
+      request_retries = 0;
+    } else {
       restart_timeout_timer();
-
-      /* index starting from 0, receivig done */
-      if (parameters_missing_idx.empty()) {
-        ssize_t missed = param_count - parameters.size();
-        RCLCPP_INFO_EXPRESSION(lg, missed == 0, "PR: parameters list received");
-        RCLCPP_WARN_EXPRESSION(
-          lg,
-          missed > 0, "PR: parameters list received, but %zd parametars are missed",
-          missed);
-        go_idle();
-        list_receiving.notify_all();
-
-      } else if (param_state == PR::RXPARAM_TIMEDOUT) {
-        uint16_t first_miss_idx = parameters_missing_idx.front();
-        RCLCPP_DEBUG(lg, "PR: requesting next timed out parameter idx=%u", first_miss_idx);
-        param_request_read("", first_miss_idx);
+      if (param_state == PR::RXPARAM_TIMEDOUT && first_missing) {
+        param_request_read("", *parameters_missing_idx.begin());
       }
     }
   }
@@ -808,7 +890,7 @@ private:
     uas->msg_set_target(rqr);
     rqr.param_index = index;
 
-    if (index != -1) {
+    if (index == -1) {
       mavlink::set_string(rqr.param_id, id);
     }
 
@@ -849,23 +931,61 @@ private:
     std_event_pub->publish(evt);
   }
 
+  bool pull_in_progress() const
+  {
+    return param_state == PR::RXLIST || param_state == PR::RXPARAM ||
+           param_state == PR::RXPARAM_TIMEDOUT;
+  }
+
+  void finish_pull(bool success)
+  {
+    list_success = success;
+    cache_complete = success;
+    request_pending = false;
+    go_idle();
+    list_receiving.notify_all();
+    if (success) {
+      RCLCPP_INFO(get_logger(), "PR: parameters list received (%zu)", received_names.size());
+    } else {
+      RCLCPP_WARN(get_logger(), "PR: parameter synchronization incomplete");
+    }
+  }
+
+  void invalidate_transactions()
+  {
+    cache_complete = false;
+    list_success = false;
+    if (pull_in_progress()) {
+      finish_pull(false);
+    }
+    for (auto & entry : set_parameters) {
+      auto & opt = entry.second;
+      if (!opt->completed.exchange(true)) {
+        opt->promise.set_value({false, opt->param});
+      }
+    }
+    go_idle();
+  }
+
   void connection_cb(bool connected) override
   {
     lock_guard lock(mutex);
 
     if (connected) {
+      accept_param_values.store(true);
       if (auto_pull) {
         schedule_pull();
       }
     } else {
-      // Discard queued values from the previous FCU connection. A worker batch
-      // already in flight checks this epoch again before mutating the cache.
+      accept_param_values.store(false);
       connection_epoch.fetch_add(1);
       {
         std::lock_guard<std::mutex> queue_lock(param_queue_mutex);
         param_queue.clear();
+        queue_overflow.store(false);
       }
       schedule_timer->cancel();
+      invalidate_transactions();
       clear_all_parameters();
     }
   }
@@ -875,24 +995,65 @@ private:
     schedule_timer->reset();
   }
 
+  void begin_pull()
+  {
+    pull_started = Steady::now();
+    pull_deadline = pull_started + param_list_timeout.to_chrono<std::chrono::nanoseconds>();
+    list_success = false;
+    cache_complete = false;
+    param_count = -1;
+    parameters_missing_idx.clear();
+    received_indices.clear();
+    received_names.clear();
+    param_state = PR::RXLIST;
+    param_rx_retries = param_retries_count;
+    request_pending = false;
+    request_retries = 0;
+    next_request = pull_started;
+    clear_all_parameters();
+    schedule_timer->cancel();
+    if (paced_interval_ms > 0) {
+      RCLCPP_INFO(get_logger(), "PR: starting paced indexed pull (%d ms)", paced_interval_ms);
+    } else {
+      restart_timeout_timer();
+      param_request_list();
+    }
+  }
+
   void schedule_cb()
   {
     lock_guard lock(mutex);
     schedule_timer->cancel();
-
     if (param_state != PR::IDLE) {
-      // try later
-      RCLCPP_DEBUG(get_logger(), "PR: busy, reschedule pull");
       schedule_pull();
+      return;
     }
+    begin_pull();
+  }
 
-    RCLCPP_DEBUG(get_logger(), "PR: start scheduled pull");
-    param_state = PR::RXLIST;
-    param_rx_retries = param_retries_count;
-    clear_all_parameters();
-
-    restart_timeout_timer();
-    param_request_list();
+  void paced_tick()
+  {
+    const auto now = Steady::now();
+    if (request_pending && now < request_deadline) {
+      return;
+    }
+    if (now < next_request) {
+      return;
+    }
+    if (request_pending) {
+      if (request_retries >= static_cast<size_t>(std::max(0, param_retries_count))) {
+        finish_pull(false);
+        return;
+      }
+      ++request_retries;
+    } else {
+      requested_index = param_state == PR::RXLIST ? 0 : *parameters_missing_idx.begin();
+      request_retries = 0;
+    }
+    request_pending = true;
+    next_request = now + std::chrono::milliseconds(paced_interval_ms);
+    request_deadline = now + param_set_timeout.to_chrono<std::chrono::nanoseconds>();
+    param_request_read("", static_cast<int16_t>(requested_index));
   }
 
   void timeout_cb()
@@ -901,85 +1062,52 @@ private:
     timeout_timer->cancel();
 
     auto lg = get_logger();
+    if (pull_in_progress() && paced_interval_ms > 0) {
+      return;
+    }
+    if (pull_in_progress() && Steady::now() >= pull_deadline) {
+      finish_pull(false);
+      return;
+    }
 
     if (param_state == PR::RXLIST && param_rx_retries > 0) {
-      param_rx_retries--;
-      RCLCPP_WARN(lg, "PR: request list timeout, retries left %zu", param_rx_retries);
-
+      --param_rx_retries;
       restart_timeout_timer();
       param_request_list();
-
+    } else if (param_state == PR::RXLIST) {
+      finish_pull(false);
     } else if (param_state == PR::RXPARAM || param_state == PR::RXPARAM_TIMEDOUT) {
-      if (parameters_missing_idx.empty()) {
-        RCLCPP_WARN(
-          lg, "PR: missing list is clear, but we in RXPARAM state, "
-          "maybe last rerequest fails. Params missed: %zd",
-          param_count - parameters.size());
-        go_idle();
-        list_receiving.notify_all();
+      if (parameters_missing_idx.empty() || param_rx_retries == 0) {
+        // Never report a truncated list as a successful pull.
+        finish_pull(false);
         return;
       }
-
       param_state = PR::RXPARAM_TIMEDOUT;
-      uint16_t first_miss_idx = parameters_missing_idx.front();
-      if (param_rx_retries > 0) {
-        param_rx_retries--;
-        RCLCPP_WARN(
-          lg, "PR: request param #%u timeout, retries left %zu, and %zu params still missing",
-          first_miss_idx, param_rx_retries, parameters_missing_idx.size());
-        restart_timeout_timer();
-        param_request_read("", first_miss_idx);
-
-      } else {
-        RCLCPP_ERROR(lg, "PR: request param #%u completely missing.", first_miss_idx);
-        parameters_missing_idx.pop_front();
-        restart_timeout_timer();
-        if (!parameters_missing_idx.empty()) {
-          param_rx_retries = param_retries_count;
-          first_miss_idx = parameters_missing_idx.front();
-
-          RCLCPP_WARN(
-            lg, "PR: %zu params still missing, trying to request next: #%u",
-            parameters_missing_idx.size(), first_miss_idx);
-          param_request_read("", first_miss_idx);
-        }
-      }
-
+      --param_rx_retries;
+      restart_timeout_timer();
+      param_request_read("", *parameters_missing_idx.begin());
     } else if (param_state == PR::TXPARAM) {
       auto it = set_parameters.begin();
       if (it == set_parameters.end()) {
-        RCLCPP_DEBUG(lg, "PR: send list empty, but state TXPARAM");
         go_idle();
         return;
       }
-
+      if (it->second->completed.load()) {
+        return;
+      }
       if (it->second->retries_remaining > 0) {
-        it->second->retries_remaining--;
-        RCLCPP_WARN(
-          lg, "PR: Resend param set for %s, retries left %zu",
-          it->second->param.param_id.c_str(),
-          it->second->retries_remaining.load());
+        --it->second->retries_remaining;
+        RCLCPP_WARN(lg, "PR: Resend param set for %s", it->first.c_str());
         restart_timeout_timer();
         param_set(it->second->param);
-
-      } else {
-        RCLCPP_ERROR(
-          lg, "PR: Param set for %s timed out.",
-          it->second->param.param_id.c_str());
-        // Guard against double-set if param value arrives late
-        if (!it->second->completed.exchange(true)) {
-          it->second->promise.set_value({false, it->second->param});
-        }
+      } else if (!it->second->completed.exchange(true)) {
+        it->second->promise.set_value({false, it->second->param});
       }
-
-    } else {
-      RCLCPP_DEBUG(lg, "PR: timeout in IDLE!");
     }
   }
 
   void restart_timeout_timer()
   {
-    is_timedout = false;
     timeout_timer->reset();
   }
 
@@ -989,13 +1117,16 @@ private:
     timeout_timer->cancel();
   }
 
-  bool wait_fetch_all()
+  bool wait_fetch_all(unique_lock & lock)
   {
-    std::unique_lock<std::mutex> lock(list_cond_mutex);
-
-    return list_receiving.wait_for(lock,
-          param_list_timeout.to_chrono<std::chrono::nanoseconds>()) == std::cv_status::no_timeout &&
-           !is_timedout;
+    // Predicate + shared state lock avoids missed notifications and races.
+    if (!list_receiving.wait_until(lock, pull_deadline, [this]() {
+        return !pull_in_progress();
+      }))
+    {
+      finish_pull(false);
+    }
+    return list_success && !queue_overflow.load();
   }
 
   ParamSetOpt::Result wait_param_set_ack_for(const std::shared_ptr<ParamSetOpt> opt)
@@ -1015,6 +1146,10 @@ private:
   {
     unique_lock lock(mutex);
 
+    if (param_state != PR::IDLE || !accept_param_values.load()) {
+      return {false, param};
+    }
+
     // add to waiting list
     auto opt = std::make_shared<ParamSetOpt>(param, param_retries_count);
     set_parameters[param.param_id] = opt;
@@ -1029,8 +1164,9 @@ private:
 
     // free opt data
     set_parameters.erase(param.param_id);
-
-    go_idle();
+    if (param_state == PR::TXPARAM) {
+      go_idle();
+    }
     return res;
   }
 
@@ -1060,44 +1196,17 @@ private:
   {
     unique_lock lock(mutex);
 
-    auto is_in_progress = [&]() -> bool {
-        return
-          param_state == PR::RXLIST ||
-          param_state == PR::RXPARAM ||
-          param_state == PR::RXPARAM_TIMEDOUT
-        ;
-      };
-
-    if ((param_state == PR::IDLE && parameters.empty()) ||
-      req->force_pull)
-    {
-      if (!req->force_pull) {
-        RCLCPP_DEBUG(get_logger(), "PR: start pull");
-      } else {
-        RCLCPP_INFO(get_logger(), "PR: start force pull");
-      }
-
-      param_state = PR::RXLIST;
-      param_rx_retries = param_retries_count;
-      clear_all_parameters();
-
-      schedule_timer->cancel();
-      restart_timeout_timer();
-      param_request_list();
-
-      lock.unlock();
-      res->success = wait_fetch_all();
-
-    } else if (is_in_progress()) {
-      lock.unlock();
-      res->success = wait_fetch_all();
-
+    if (!accept_param_values.load() || param_state == PR::TXPARAM) {
+      res->success = false;
+    } else if (pull_in_progress()) {
+      // Join the active download; do not reset its state mid-transaction.
+      res->success = wait_fetch_all(lock);
+    } else if (req->force_pull || !cache_complete) {
+      begin_pull();
+      res->success = wait_fetch_all(lock);
     } else {
-      lock.unlock();
       res->success = true;
     }
-
-    lock.lock();
     res->param_received = parameters.size();
   }
 
