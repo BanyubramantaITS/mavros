@@ -26,7 +26,7 @@
 #include <string>
 #include <set>
 #include <unordered_map>
-#include <list>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -456,6 +456,7 @@ public:
       event_qos);
 
     srv_cg = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    read_cg = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     param_worker_cg = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     param_worker_timer = node->create_wall_timer(
       5ms, std::bind(&ParamPlugin::process_param_queue, this), param_worker_cg);
@@ -477,11 +478,11 @@ public:
     //! Get parameter values from the local cache.
     get_parameters_srv = node->create_service<rcl_interfaces::srv::GetParameters>(
       PSN::get_parameters,
-      std::bind(&ParamPlugin::get_parameters_cb, this, _1, _2), qos, srv_cg);
+      std::bind(&ParamPlugin::get_parameters_cb, this, _1, _2), qos, read_cg);
     //! Get parameter types from the local cache.
     get_parameter_types_srv = node->create_service<rcl_interfaces::srv::GetParameterTypes>(
       PSN::get_parameter_types,
-      std::bind(&ParamPlugin::get_parameter_types_cb, this, _1, _2), qos, srv_cg);
+      std::bind(&ParamPlugin::get_parameter_types_cb, this, _1, _2), qos, read_cg);
     //! Set parameter values (PARAM_SET for each).
     set_parameters_srv = node->create_service<rcl_interfaces::srv::SetParameters>(
       PSN::set_parameters,
@@ -494,11 +495,11 @@ public:
     //! Describe parameter descriptors from the local cache.
     describe_parameters_srv = node->create_service<rcl_interfaces::srv::DescribeParameters>(
       PSN::describe_parameters,
-      std::bind(&ParamPlugin::describe_parameters_cb, this, _1, _2), qos, srv_cg);
+      std::bind(&ParamPlugin::describe_parameters_cb, this, _1, _2), qos, read_cg);
     //! List parameter names from the local cache.
     list_parameters_srv = node->create_service<rcl_interfaces::srv::ListParameters>(
       PSN::list_parameters,
-      std::bind(&ParamPlugin::list_parameters_cb, this, _1, _2), qos, srv_cg);
+      std::bind(&ParamPlugin::list_parameters_cb, this, _1, _2), qos, read_cg);
 
     enable_node_watch_parameters();
 
@@ -517,12 +518,14 @@ public:
     // when link/FCU telemetry deadlines matter more than download speed.
     paced_interval_ms = node->declare_parameter<int>("paced_pull_interval_ms", 0);
     const auto queue_limit = node->declare_parameter<int>("param_queue_capacity", 2048);
+    const auto window = node->declare_parameter<int>("paced_pull_window", 1);
     if (paced_interval_ms < 0 || paced_interval_ms > 60000 ||
-      queue_limit < 1 || queue_limit > 65536)
+      queue_limit < 1 || queue_limit > 65536 || window < 1 || window > 16)
     {
       throw std::invalid_argument("Invalid parameter pacing/queue capacity");
     }
     param_queue_capacity = static_cast<size_t>(queue_limit);
+    paced_window = static_cast<size_t>(window);
 
     //! Timeout for a single PARAM_SET retry (seconds).
     node_declare_and_watch_parameter(
@@ -591,6 +594,7 @@ private:
   rclcpp::TimerBase::SharedPtr param_worker_timer;
 
   rclcpp::CallbackGroup::SharedPtr srv_cg;
+  rclcpp::CallbackGroup::SharedPtr read_cg;
   rclcpp::Service<mavros_msgs::srv::ParamPull>::SharedPtr pull_srv;
   // rclcpp::Service<mavros_msgs::srv::ParamPush>::SharedPtr push_srv;
   rclcpp::Service<mavros_msgs::srv::ParamSetV2>::SharedPtr set_srv;
@@ -621,10 +625,13 @@ private:
   Steady::time_point pull_started{};
   Steady::time_point pull_deadline{};
   Steady::time_point next_request{};
-  Steady::time_point request_deadline{};
-  bool request_pending{false};
-  uint16_t requested_index{0};
-  size_t request_retries{0};
+  struct PendingRead
+  {
+    Steady::time_point deadline;
+    size_t retries;
+  };
+  size_t paced_window{1};
+  std::map<uint16_t, PendingRead> pending_reads;
   bool cache_complete{false};
   bool list_success{false};
   std::vector<std::string> received_indices;
@@ -724,8 +731,17 @@ private:
     if (param_id.empty()) {
       return;
     }
-    if (cache_complete && pmsg.param_count != UINT16_MAX &&
+    if (param_count > 0 && pmsg.param_count != UINT16_MAX &&
       pmsg.param_count != param_count)
+    {
+      cache_complete = false;
+      if (pull_in_progress() && param_state != PR::RXLIST) {
+        finish_pull(false);
+      }
+    }
+    if (cache_complete && pmsg.param_index != UINT16_MAX &&
+      (pmsg.param_index >= received_indices.size() ||
+      received_indices[pmsg.param_index] != param_id))
     {
       cache_complete = false;
     }
@@ -810,9 +826,8 @@ private:
     if (pmsg.param_index == UINT16_MAX) {
       return;
     }
-    if (paced_interval_ms > 0 &&
-      (!request_pending || pmsg.param_index != requested_index))
-    {
+    if (paced_interval_ms > 0 && pending_reads.count(pmsg.param_index) == 0) {
+      // Late duplicates cannot advance the current request window.
       return;
     }
     if (pmsg.param_count == 0 || pmsg.param_count == UINT16_MAX ||
@@ -858,8 +873,7 @@ private:
     if (parameters_missing_idx.empty()) {
       finish_pull(true);
     } else if (paced_interval_ms > 0) {
-      request_pending = false;
-      request_retries = 0;
+      pending_reads.erase(pmsg.param_index);
     } else {
       restart_timeout_timer();
       if (param_state == PR::RXPARAM_TIMEDOUT && first_missing) {
@@ -939,9 +953,10 @@ private:
 
   void finish_pull(bool success)
   {
+    success = success && !queue_overflow.load() && accept_param_values.load();
     list_success = success;
     cache_complete = success;
-    request_pending = false;
+    pending_reads.clear();
     go_idle();
     list_receiving.notify_all();
     if (success) {
@@ -1007,8 +1022,7 @@ private:
     received_names.clear();
     param_state = PR::RXLIST;
     param_rx_retries = param_retries_count;
-    request_pending = false;
-    request_retries = 0;
+    pending_reads.clear();
     next_request = pull_started;
     clear_all_parameters();
     schedule_timer->cancel();
@@ -1034,26 +1048,48 @@ private:
   void paced_tick()
   {
     const auto now = Steady::now();
-    if (request_pending && now < request_deadline) {
-      return;
-    }
     if (now < next_request) {
       return;
     }
-    if (request_pending) {
-      if (request_retries >= static_cast<size_t>(std::max(0, param_retries_count))) {
-        finish_pull(false);
+
+    // Prioritize expired requests. The minimum send interval applies equally
+    // to first attempts and retries. Never send a burst to fill the window.
+    for (auto & entry : pending_reads) {
+      if (now >= entry.second.deadline) {
+        if (entry.second.retries >= static_cast<size_t>(std::max(0, param_retries_count))) {
+          finish_pull(false);
+          return;
+        }
+        ++entry.second.retries;
+        entry.second.deadline = now + param_set_timeout.to_chrono<std::chrono::nanoseconds>();
+        next_request = now + std::chrono::milliseconds(paced_interval_ms);
+        param_request_read("", static_cast<int16_t>(entry.first));
         return;
       }
-      ++request_retries;
-    } else {
-      requested_index = param_state == PR::RXLIST ? 0 : *parameters_missing_idx.begin();
-      request_retries = 0;
     }
-    request_pending = true;
+
+    if (pending_reads.size() >= paced_window) {
+      return;
+    }
+    // First discover the current parameter count with one indexed read.
+    uint16_t index = 0;
+    if (param_state == PR::RXLIST) {
+      if (!pending_reads.empty()) {
+        return;
+      }
+    } else {
+      auto missing = std::find_if(
+        parameters_missing_idx.begin(), parameters_missing_idx.end(),
+        [this](uint16_t idx) {return pending_reads.count(idx) == 0;});
+      if (missing == parameters_missing_idx.end()) {
+        return;
+      }
+      index = *missing;
+    }
+    pending_reads.emplace(
+      index, PendingRead{now + param_set_timeout.to_chrono<std::chrono::nanoseconds>(), 0});
     next_request = now + std::chrono::milliseconds(paced_interval_ms);
-    request_deadline = now + param_set_timeout.to_chrono<std::chrono::nanoseconds>();
-    param_request_read("", static_cast<int16_t>(requested_index));
+    param_request_read("", static_cast<int16_t>(index));
   }
 
   void timeout_cb()
@@ -1146,7 +1182,7 @@ private:
   {
     unique_lock lock(mutex);
 
-    if (param_state != PR::IDLE || !accept_param_values.load()) {
+    if (param_state != PR::IDLE || !accept_param_values.load() || queue_overflow.load()) {
       return {false, param};
     }
 
@@ -1196,7 +1232,7 @@ private:
   {
     unique_lock lock(mutex);
 
-    if (!accept_param_values.load() || param_state == PR::TXPARAM) {
+    if (!accept_param_values.load() || param_state == PR::TXPARAM || queue_overflow.load()) {
       res->success = false;
     } else if (pull_in_progress()) {
       // Join the active download; do not reset its state mid-transaction.

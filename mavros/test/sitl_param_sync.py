@@ -130,6 +130,7 @@ def main():
     parser.add_argument("--domain", type=int, required=True)
     parser.add_argument("--instance", type=int, required=True)
     parser.add_argument("--interval-ms", type=int, default=20)
+    parser.add_argument("--window", type=int, default=1)
     parser.add_argument("--queue-capacity", type=int, default=2048)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--px4-image", default="")
@@ -165,7 +166,7 @@ def main():
     sitl = None
     summary = {"vehicle": args.vehicle, "mode": args.mode, "prefix": prefix,
                "domain": args.domain, "instance": args.instance, "fault": args.fault,
-               "automatic": args.automatic, "status": "incomplete"}
+               "automatic": args.automatic, "window": args.window, "status": "incomplete"}
     raw, raw31, imu, requests, values, heartbeats, events = [], [], [], [], [], [], []
     initial = time.monotonic()
 
@@ -236,7 +237,7 @@ def main():
             f"/mavros/param:\n  ros__parameters:\n    param_list_timeout: {float(args.timeout)}\n"
             + ("" if args.mode == "stock" else
                f"    auto_pull: true\n    paced_pull_interval_ms: {args.interval_ms if args.mode == 'paced' else 0}\n"
-               f"    param_queue_capacity: {args.queue_capacity}\n")
+               f"    param_queue_capacity: {args.queue_capacity}\n    paced_pull_window: {args.window}\n")
             + ("    param_set_timeout: 5.0\n" if args.fault == "heartbeat-pause" else ""))
         rclpy.init()
         node = rclpy.create_node(f"param_sitl_probe_{args.domain}")
@@ -314,6 +315,8 @@ def main():
         future = pull.call_async(ParamPull.Request(force_pull=not args.automatic))
         deadline = begin + args.timeout + 15
         last_print = begin
+        read_probe = None
+        read_probe_started = None
         while not future.done() and time.monotonic() < deadline:
             rclpy.spin_once(node, timeout_sec=.03)
             now = time.monotonic()
@@ -321,6 +324,12 @@ def main():
                 os.kill(sitl.pid, signal.SIGSTOP)
                 paused = True
                 print("paused SITL during active pull", flush=True)
+            if args.mode == "paced" and read_probe is None and len(values) >= 10:
+                read_probe = list_cli.call_async(ListParameters.Request())
+                read_probe_started = now
+            if read_probe is not None and read_probe.done() and "active_cache_read_ms" not in summary:
+                summary["active_cache_read_ms"] = round((now - read_probe_started) * 1000, 3)
+                summary["active_cache_read_count"] = len(read_probe.result().result.names)
             if now - last_print >= 20:
                 print(args.vehicle, args.mode, "sync", round(now-begin, 1),
                       "s", len(values), "parameter values", flush=True)
